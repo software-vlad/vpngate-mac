@@ -56,13 +56,14 @@ ln -sfn ~/vpngate-mac/vpngate-off.sh ~/vpngate-off.sh
 - On failure after all attempts, nothing is left connected.
 - Do not run concurrent instances.
 - Turn off any other VPN and its kill switch before running. Re-enable your own VPN after `vpngate-off.sh` if desired.
+- Before selecting candidates, the script checks the default route. If it still uses a `utun`/`tun`/`tap`/`ppp` interface (e.g. Cloudflare WARP or Urban VPN is active), the script exits 1 with instructions and marks no server as failed. It expects the normal Wi-Fi/Ethernet interface (e.g. `en0`).
 - Successful servers are excluded for 24 hours. Failed servers are excluded for 24 hours and are never retried during that window.
 - If no unused server is left: recently failed servers are still never picked. If a successful server exists, the one used longest ago is reused with a warning. If every remaining server failed in the last 24h, the script prints a cooldown message and exits 1 (wait, or use `--reset-history`).
-- Per-candidate connect timeout: 35s. Latency test: HTTPS GET to `https://www.gstatic.com/generate_204` with `curl --connect-timeout 4 --max-time 8`; accepts HTTP 2xx/3xx and latency <= 5000 ms. Up to 5 candidates per run.
+- Connection uses `vpngate connect -d <hostname>`. The vpngate CLI times out after 30s if OpenVPN does not reach CONNECTED; failures are recorded and the next candidate is tried. Latency test: HTTPS GET to `https://www.gstatic.com/generate_204` with `curl --connect-timeout 4 --max-time 8`; accepts HTTP 2xx/3xx and latency <= 5000 ms. Up to 5 candidates per run.
 - Quality tiers (ping, score): 0 = <=80 ms and >=500,000; 1 = <=150 ms and >=200,000; 2 = <=250 ms and >=50,000; 3 = everything else. Sorted by tier, lowest ping, highest score.
 - State file: `~/.vpngate/history.tsv` (TSV: timestamp, status, host, country, ip, ping_ms, score, latency_ms).
 - Network endpoints: vpngate.net (server list), www.gstatic.com (latency probe), ipinfo.io (IP display).
-- Environment overrides: `VPNGATE_MAX_LATENCY_MS=5000`, `VPNGATE_CURL_MAX_TIME=8`, `VPNGATE_CONNECT_TIMEOUT=35`, `VPNGATE_MAX_ATTEMPTS=5`, `VPNGATE_LATENCY_URL=https://www.gstatic.com/generate_204`.
+- Environment overrides: `VPNGATE_MAX_LATENCY_MS=5000`, `VPNGATE_CURL_MAX_TIME=8`, `VPNGATE_MAX_ATTEMPTS=5`, `VPNGATE_LATENCY_URL=https://www.gstatic.com/generate_204`.
 
 ## For AI agents
 

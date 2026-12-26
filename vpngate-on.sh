@@ -37,7 +37,6 @@ not retried during the 24h window. Use --reset-history to clear cooldowns.
 Environment overrides:
   VPNGATE_MAX_LATENCY_MS=5000   max acceptable page-load latency in ms
   VPNGATE_CURL_MAX_TIME=8       curl timeout in seconds for the latency test
-  VPNGATE_CONNECT_TIMEOUT=35    seconds to wait for each tunnel to come up
   VPNGATE_MAX_ATTEMPTS=5        max servers to try per run
 
 Shortcut: ~/vpngate-next.sh  ==  ~/vpngate-on.sh --next
@@ -63,7 +62,6 @@ done
 
 MAX_LATENCY_MS="${VPNGATE_MAX_LATENCY_MS:-5000}"
 CURL_MAX_TIME="${VPNGATE_CURL_MAX_TIME:-8}"
-CONNECT_TIMEOUT="${VPNGATE_CONNECT_TIMEOUT:-35}"
 MAX_ATTEMPTS="${VPNGATE_MAX_ATTEMPTS:-5}"
 LATENCY_URL="${VPNGATE_LATENCY_URL:-https://www.gstatic.com/generate_204}"
 REUSE_AFTER_SECS=86400
@@ -130,6 +128,26 @@ if [[ -n "$CURRENT_HOST" ]]; then
   echo "Disconnecting from $CURRENT_HOST..."
 fi
 vg disconnect >/dev/null 2>&1 || true
+
+# OpenVPN needs the normal Wi-Fi/Ethernet default route. If another VPN
+# (Cloudflare WARP, Urban VPN, etc.) still owns the default route, every
+# attempt will stall in WAIT until vpngate's own 30s timeout; stop early
+# instead of marking healthy servers as failed.
+is_other_vpn_iface() {
+  case "$1" in
+    utun[0-9]*|tun[0-9]*|tap[0-9]*|ppp[0-9]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+sleep 2
+DEFAULT_IF="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}')"
+if [[ -n "$DEFAULT_IF" ]] && is_other_vpn_iface "$DEFAULT_IF"; then
+  echo "Another VPN is controlling your default route (interface $DEFAULT_IF)." >&2
+  echo "Quit Cloudflare WARP, Urban VPN, or any other VPN (and its kill switch)," >&2
+  echo "confirm 'route -n get default' shows en0 (Wi-Fi/Ethernet), then run" >&2
+  echo "~/vpngate-on.sh again. No servers were marked as failed." >&2
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Server list + candidate selection (24h history, quality tiers, LRU fallback)
@@ -305,30 +323,13 @@ if [[ "$REUSE_WARN" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Helpers: connect with a time limit, measure page latency, record history
+# Helpers: connect, measure page latency, record history
 # ---------------------------------------------------------------------------
 attempt_connect() {
-  local host="$1" out="$2" rc=0
-  sudo -n env PATH="$VPN_PATH" \
-    VPNGATE_VP="$VP" VPNGATE_HOST="$host" VPNGATE_OUT="$out" VPNGATE_TIMEOUT="$CONNECT_TIMEOUT" \
-    /bin/zsh -c '
-      "$VPNGATE_VP" connect -d "$VPNGATE_HOST" >"$VPNGATE_OUT" 2>&1 &
-      pid=$!
-      waited=0
-      while kill -0 "$pid" 2>/dev/null; do
-        if [ "$waited" -ge "$VPNGATE_TIMEOUT" ]; then
-          kill -TERM "$pid" 2>/dev/null || true
-          sleep 1
-          kill -KILL "$pid" 2>/dev/null || true
-          echo "  -> timed out after ${VPNGATE_TIMEOUT}s" >>"$VPNGATE_OUT"
-          exit 124
-        fi
-        sleep 1
-        waited=$((waited + 1))
-      done
-      wait "$pid"
-    ' || rc=$?
-  return $rc
+  local host="$1" out="$2"
+  # `vpngate connect -d <hostname>` is the documented daemon mode; vpngate
+  # itself times out after 30s without CONNECTED and cleans up OpenVPN.
+  sudo -n env PATH="$VPN_PATH" "$VP" connect -d "$host" >"$out" 2>&1
 }
 
 record_history() {
@@ -360,14 +361,8 @@ while IFS='|' read -r host country ip ping score; do
     exit 1
   fi
 
-  ATTEMPT_RC=0
-  attempt_connect "$host" "$CONNLOG" || ATTEMPT_RC=$?
-  if (( ATTEMPT_RC != 0 )); then
-    if (( ATTEMPT_RC == 124 )); then
-      echo "  -> timed out after ${CONNECT_TIMEOUT}s waiting for CONNECTED; trying next server. Last log lines:"
-    else
-      echo "  -> could not connect (exit ${ATTEMPT_RC}); trying next server. Last log lines:"
-    fi
+  if ! attempt_connect "$host" "$CONNLOG"; then
+    echo "  -> could not connect; trying next server. Last log lines:"
     grep -v -E 'VERIFY|TLS: move_session|tls_multi_process' "$CONNLOG" 2>/dev/null | tail -5 | sed 's/^/     /'
     vg disconnect >/dev/null 2>&1 || true
     record_history fail "$host" "$country" "$ip" "$ping" "$score" 0
@@ -415,8 +410,9 @@ done <<< "$CANDIDATES"
 if [[ -z "$CONNECTED_HOST" ]]; then
   echo
   echo "VPN Gate could not connect to a working server among the $ATTEMPT tried." >&2
-  echo "Each failed server is skipped for the next 24 hours. Make sure your own VPN" >&2
-  echo "is fully off and its kill switch is disabled, then run ~/vpngate-next.sh again." >&2
+  echo "Each failed server is skipped for the next 24 hours. Make sure no other VPN" >&2
+  echo "is running (including Cloudflare WARP, Urban VPN, and kill switches), then" >&2
+  echo "run ~/vpngate-next.sh again." >&2
   exit 1
 fi
 

@@ -48,7 +48,7 @@ VPN Gate is a popular free volunteer VPN network, but using it on macOS normally
 - **24-hour "not used today" memory.** Successfully used servers are skipped for 24 hours, so cycling through servers actually gives you different relays instead of the same one every time.
 - **Better server picks.** Ranks candidates in quality tiers by ping and VPN Gate score, then verifies real page-load latency after connecting.
 - **Automatic failover with 24-hour failure memory.** Dead, blocked, or slow servers are recorded as failed and never retried for 24 hours; the script automatically tries the next candidate (up to 5 per run), so the next run moves on to fresh servers.
-- **Fast switching.** Each connection attempt has a 35-second cap, and the latency check has an 8-second cap. A typical successful switch takes about 15–30 seconds.
+- **Fast switching.** Each connection attempt uses the `vpngate` CLI's built-in 30-second timeout, and the latency check has an 8-second cap. A typical successful switch takes about 15–30 seconds.
 - **CLI and automation friendly.** Deterministic commands, exit codes, environment overrides, and readable state — no GUI or proprietary daemon. Easy for scripts, developers, and AI agents to drive.
 - **No telemetry or accounts.** No API keys, no sign-up, no analytics. Just three readable shell scripts.
 
@@ -194,7 +194,7 @@ VPNGATE_MAX_LATENCY_MS=2500 ~/vpngate-next.sh
 
 ## How it works
 
-1. **Check existing connection.** `vpngate status` tells the script whether a background tunnel is already running. Without `--next`, an already-connected run prints status and exits. With `--next`, or when disconnected, any old VPN Gate tunnel is stopped first.
+1. **Check existing connection and conflicting VPNs.** `vpngate status` tells the script whether a background tunnel is already running. Without `--next`, an already-connected run prints status and exits. With `--next`, or when disconnected, any old VPN Gate tunnel is stopped first. The script then checks the default route: if another VPN (Cloudflare WARP, Urban VPN, etc.) still owns it through a `utun`/`tun`/`tap`/`ppp` interface, the script stops with a clear message and marks **no** server as failed. It expects the default route to use normal Wi-Fi/Ethernet (`en0`, etc.).
 
 2. **Fetch the server list.** The script calls the `vpngate` CLI for the live server list (`vpngate list -o csv`), using its cache when valid and refreshing from vpngate.net when needed. `--country` is passed through to that list filter.
 
@@ -225,7 +225,7 @@ VPNGATE_MAX_LATENCY_MS=2500 ~/vpngate-next.sh
 
 6. **Try candidates with a live latency gate (up to 5 servers).** For each candidate:
 
-   - Connect in the background with a per-server limit of **35 seconds** (`VPNGATE_CONNECT_TIMEOUT`). Timeouts are cleaned up with `vpngate disconnect`, recorded as `fail`, and the next candidate is tried.
+   - Connect in the background with `vpngate connect -d <hostname>`. The `vpngate` CLI itself times out after **30 seconds** if OpenVPN has not reported `CONNECTED` (for example, it stays in `WAIT`). The script then cleans up with `vpngate disconnect`, records `fail`, and tries the next candidate.
    - With the tunnel up, load `https://www.gstatic.com/generate_204` through the VPN and measure total page-load time (`curl`'s `time_total`):
      - Hard request timeout: **8 seconds** (`VPNGATE_CURL_MAX_TIME`)
      - Maximum accepted latency: **5000 ms** (`VPNGATE_MAX_LATENCY_MS`)
@@ -345,7 +345,6 @@ The scripts locate Homebrew dynamically, so they work with the Apple Silicon pre
 | --- | --- | --- |
 | `VPNGATE_MAX_LATENCY_MS` | `5000` | Reject a server if page-load latency is above this many milliseconds |
 | `VPNGATE_CURL_MAX_TIME` | `8` | `curl --max-time` in seconds for the latency test |
-| `VPNGATE_CONNECT_TIMEOUT` | `35` | Seconds to wait for each connection attempt before killing it and trying the next candidate |
 | `VPNGATE_MAX_ATTEMPTS` | `5` | Maximum candidate servers to try per run |
 | `VPNGATE_LATENCY_URL` | `https://www.gstatic.com/generate_204` | URL loaded through the tunnel for the latency test |
 
@@ -363,7 +362,8 @@ VPNGATE_MAX_LATENCY_MS=3000 VPNGATE_MAX_ATTEMPTS=8 ~/vpngate-next.sh
 | `sudo: a password is required` or no password prompt | Run the script in Terminal; it calls `sudo -v` once. It cannot prompt in a non-interactive environment. |
 | `admin authorization expired` | Cached `sudo` credentials timed out mid-run. The server is not marked failed; re-run `~/vpngate-next.sh` from Terminal to enter your password again. |
 | `Missing .../openvpn` or `Missing .../vpngate` | Run `brew install openvpn davegallant/public/vpngate`. |
-| Every server fails | Turn off your own VPN app completely, including its kill switch. Leftover tunnel routes from another VPN client will block or fight OpenVPN. Each server that failed is then skipped for 24h; rerun `~/vpngate-next.sh`, which will try different servers. |
+| `Another VPN is controlling your default route...` | Cloudflare WARP, Urban VPN, or another VPN is still active. Run `warp-cli disconnect`, quit Urban VPN completely, and check `route -n get default` shows `interface: en0` (or your active Wi-Fi/Ethernet interface). Then rerun `~/vpngate-on.sh`. No servers are marked failed by this check. |
+| Every server fails (OpenVPN stays in `WAIT`) | Turn off every other VPN app completely, including Cloudflare WARP (`warp-cli disconnect`), Urban VPN, and any kill switch. Leftover tunnel routes from another VPN client block or fight OpenVPN. Each server that actually failed is then skipped for 24h; rerun `~/vpngate-next.sh`, which will try different servers. |
 | `No usable VPN Gate server left...` | Every candidate was used or failed within the last 24h; failed servers are never retried in that window. Wait for the cooldown to expire, or clear history with `~/vpngate-on.sh --reset-history`. |
 | `Could not fetch the VPN Gate server list` | Check internet/DNS and try again. VPN Gate's API can be slow; the script retries with a forced refresh. |
 | `No VPN Gate servers available for 'X'` | Try the country name or two-letter code (`Japan`, `jp`), or run without a country filter. |
@@ -446,6 +446,7 @@ brew untap davegallant/public
 - Verified setup: macOS 27.2.1 on Apple Silicon (arm64), Homebrew 7.0.22, OpenVPN 2.7.10, vpngate 0.9.1.
 - Scripts were checked with `zsh -n`.
 - Ranking and history logic was tested offline with sample server lists covering unused selection, 24-hour success exclusion, 24-hour failure exclusion with no retries during the window (including a failure newer than an older success), duplicate-host handling, malformed history rows, current-server exclusion, quality-tier ordering, and all-used oldest-first fallback.
+- The default-route conflict check was tested offline against `utun`/`tun`/`tap`/`ppp` and normal Ethernet interface names.
 - A live connection depends on VPN Gate volunteer servers being up and reachable from your network. The scripts try up to five candidates automatically.
 - Latency is total HTTPS request time through the tunnel to `gstatic.com/generate_204` (DNS + TCP + TLS + tiny HTTP response), not ICMP ping.
 - Intel Macs are supported through Homebrew path detection but were not directly tested here.

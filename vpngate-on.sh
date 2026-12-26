@@ -293,9 +293,9 @@ attempt_connect() {
 }
 
 record_history() {
-  local status="$1" host="$2" country="$3" ip="$4" ping="$5" score="$6" latency="${7:-0}"
+  local result="$1" host="$2" country="$3" ip="$4" ping="$5" score="$6" latency="${7:-0}"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$(date +%s)" "$status" "$host" "$country" "$ip" "$ping" "$score" "$latency" >> "$HISTORY"
+    "$(date +%s)" "$result" "$host" "$country" "$ip" "$ping" "$score" "$latency" >> "$HISTORY"
 }
 
 # ---------------------------------------------------------------------------

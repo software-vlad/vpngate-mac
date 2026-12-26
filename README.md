@@ -47,7 +47,7 @@ VPN Gate is a popular free volunteer VPN network, but using it on macOS normally
 - **One-command server rotation.** `~/vpngate-next.sh` disconnects and switches to the next good server — handy when a relay gets slow or stops working.
 - **24-hour "not used today" memory.** Successfully used servers are skipped for 24 hours, so cycling through servers actually gives you different relays instead of the same one every time.
 - **Better server picks.** Ranks candidates in quality tiers by ping and VPN Gate score, then verifies real page-load latency after connecting.
-- **Automatic failover.** Dead, blocked, or slow servers are rejected and marked for a 30-minute cooldown; the script automatically tries the next candidate (up to 5 per run).
+- **Automatic failover with 24-hour failure memory.** Dead, blocked, or slow servers are recorded as failed and never retried for 24 hours; the script automatically tries the next candidate (up to 5 per run), so the next run moves on to fresh servers.
 - **Fast switching.** Each connection attempt has a 35-second cap, and the latency check has an 8-second cap. A typical successful switch takes about 15–30 seconds.
 - **CLI and automation friendly.** Deterministic commands, exit codes, environment overrides, and readable state — no GUI or proprietary daemon. Easy for scripts, developers, and AI agents to drive.
 - **No telemetry or accounts.** No API keys, no sign-up, no analytics. Just three readable shell scripts.
@@ -67,10 +67,10 @@ VPN Gate is a popular free volunteer VPN network, but using it on macOS normally
 | Rotate | `~/vpngate-next.sh` (or `~/vpngate-on.sh --next`) switches to the next unused good server |
 | Disconnect | `~/vpngate-off.sh` stops VPN Gate and shows your normal public IP again |
 | No-repeat memory | Successful servers are excluded for 24 hours |
-| Failure cooldown | Failed or too-slow servers are excluded for 30 minutes |
+| Failure cooldown | Failed or too-slow servers are excluded for 24 hours and never retried during that window |
 | Country filter | `~/vpngate-next.sh Japan`, `--country us`, etc. |
 | Quality gate | Ping/score tiers plus a live HTTPS latency test through the tunnel |
-| All-used fallback | Reuses the successful server used longest ago, with a warning |
+| All-used fallback | Reuses the successful server used longest ago, with a warning; never retries recently failed servers. If every candidate is in cooldown, exits with a clear message |
 | Automation | Clear exit status, no prompts after the initial `sudo` login, TSV history file |
 
 ---
@@ -157,7 +157,7 @@ The scripts do **not** replace Tunnelblick for people who want a polished menu-b
 
 | Command | What it does |
 | --- | --- |
-| `~/vpngate-on.sh` | Not connected: disconnects any stale VPN Gate tunnel, picks the best good server not successfully used in the last 24h, connects, tests latency, and leaves it on. Already connected: prints status and exits **without** disconnecting. |
+| `~/vpngate-on.sh` | Not connected: disconnects any stale VPN Gate tunnel, picks the best good server that was neither used nor failed in the last 24h, connects, tests latency, and leaves it on. Already connected: prints status and exits **without** disconnecting. |
 | `~/vpngate-next.sh` | Disconnects and switches to the next unused good server. Same as `~/vpngate-on.sh --next`. |
 | `~/vpngate-on.sh --next` | Same as `vpngate-next.sh`. |
 | `~/vpngate-on.sh --next Japan` | Rotate, restricted to Japan. Country names and two-letter codes both work (`Japan`, `jp`, `us`, `Germany`, …). |
@@ -201,9 +201,10 @@ VPNGATE_MAX_LATENCY_MS=2500 ~/vpngate-next.sh
 3. **Filter by history.** Each hostname's latest successful connection and latest failure are read from `~/.vpngate/history.tsv`:
 
    - Successfully connected within the last **24 hours** → skipped.
-   - Failed within the last **30 minutes** → skipped.
+   - Failed within the last **24 hours** → skipped and **never retried** during that window, even if it also has an older success.
    - The server currently connected (the one being rotated away from) → skipped.
-   - Everything else is eligible, including servers last used more than 24 hours ago.
+   - Everything else is eligible, including servers last used or failed more than 24 hours ago.
+   - Duplicate hostnames in the server list are collapsed to their best-ranked entry.
 
 4. **Rank by quality tier.** Eligible servers are sorted by tier, then lowest ping, then highest score:
 
@@ -216,7 +217,11 @@ VPNGATE_MAX_LATENCY_MS=2500 ~/vpngate-next.sh
 
    A reported ping of `0` or an unparseable ping is treated as unknown (very slow).
 
-5. **Handle all-used situations.** If every eligible server was used in the last 24 hours, the script reuses the successful server used **longest ago** (LRU order), preferring servers not recently failed, and prints a warning. That keeps `--next` usable instead of dead-ending.
+5. **Handle all-used situations.** If no unused server is left:
+
+   - Servers that failed in the last 24 hours are **never** picked.
+   - If at least one eligible server still has a recent success, the script reuses the successful server used **longest ago** (LRU order) and prints a warning.
+   - If every remaining server failed within the last 24 hours, the script prints a cooldown message and exits `1`. Wait for the 24-hour window to pass, or deliberately clear history with `~/vpngate-on.sh --reset-history`.
 
 6. **Try candidates with a live latency gate (up to 5 servers).** For each candidate:
 
@@ -225,7 +230,8 @@ VPNGATE_MAX_LATENCY_MS=2500 ~/vpngate-next.sh
      - Hard request timeout: **8 seconds** (`VPNGATE_CURL_MAX_TIME`)
      - Maximum accepted latency: **5000 ms** (`VPNGATE_MAX_LATENCY_MS`)
      - Response must be HTTP `2xx` or `3xx`
-   - If the request fails, returns an error status, or is too slow, the tunnel is closed, the server is recorded as `fail` (30-minute cooldown), and the next candidate is tried.
+   - If the request fails, returns an error status, or is too slow, the tunnel is closed, the server is recorded as `fail` (24-hour cooldown, never retried in that window), and the next candidate is tried.
+   - Before each attempt, cached `sudo` credentials are refreshed non-interactively. If admin authorization expired, the script stops with an error instead of blaming the server.
 
 7. **Success.** The server is recorded as `ok`, the tunnel stays connected in the background, and the script prints `vpngate status`, the current public IP from `https://ipinfo.io/json`, and the next commands to run.
 
@@ -256,7 +262,7 @@ curl -sS -o /dev/null --connect-timeout 4 --max-time 8 \
 | 7 | Score | `1232381` | VPN Gate server score |
 | 8 | Measured latency (ms) | `842` | Through-tunnel `time_total`; `0` if not measurable |
 
-Only the newest `ok` and newest `fail` timestamp per host matter. Entries older than 24 hours no longer block reuse (failures older than 30 minutes no longer block reuse). Clear the file with `~/vpngate-on.sh --reset-history` or delete it.
+Only the newest `ok` and newest `fail` timestamp per host matter. Both cooldowns are **24 hours**: a success blocks reuse for 24 hours, and a failure blocks the server for 24 hours and is never retried during that window. Clear the file with `~/vpngate-on.sh --reset-history` or delete it.
 
 ---
 
@@ -355,12 +361,14 @@ VPNGATE_MAX_LATENCY_MS=3000 VPNGATE_MAX_ATTEMPTS=8 ~/vpngate-next.sh
 | Symptom | What to check |
 | --- | --- |
 | `sudo: a password is required` or no password prompt | Run the script in Terminal; it calls `sudo -v` once. It cannot prompt in a non-interactive environment. |
+| `admin authorization expired` | Cached `sudo` credentials timed out mid-run. The server is not marked failed; re-run `~/vpngate-next.sh` from Terminal to enter your password again. |
 | `Missing .../openvpn` or `Missing .../vpngate` | Run `brew install openvpn davegallant/public/vpngate`. |
-| Every server fails | Turn off your own VPN app completely, including its kill switch. Leftover tunnel routes from another VPN client will block or fight OpenVPN. Then run `~/vpngate-next.sh` again. |
+| Every server fails | Turn off your own VPN app completely, including its kill switch. Leftover tunnel routes from another VPN client will block or fight OpenVPN. Each server that failed is then skipped for 24h; rerun `~/vpngate-next.sh`, which will try different servers. |
+| `No usable VPN Gate server left...` | Every candidate was used or failed within the last 24h; failed servers are never retried in that window. Wait for the cooldown to expire, or clear history with `~/vpngate-on.sh --reset-history`. |
 | `Could not fetch the VPN Gate server list` | Check internet/DNS and try again. VPN Gate's API can be slow; the script retries with a forced refresh. |
 | `No VPN Gate servers available for 'X'` | Try the country name or two-letter code (`Japan`, `jp`), or run without a country filter. |
 | Server connects but latency fails | The relay is slow or blocking the probe. The script tries the next candidate automatically. Raise `VPNGATE_MAX_LATENCY_MS` or `VPNGATE_CURL_MAX_TIME` to accept slower relays. |
-| `Note: every good server was used in the last 24h...` | All candidates are in the 24-hour history; the oldest-used one is being reused. Use `--reset-history` only if you intentionally want to forget history. |
+| `Note: every good server was used in the last 24h...` | Every eligible server has a recent success; the oldest-used successful one is being reused, and recently failed servers are still skipped. Use `--reset-history` only if you intentionally want to forget history. |
 | Still shows the old IP/location | Run `~/vpngate-off.sh`, make sure your other VPN is off or on as intended, then check `curl -s https://ipinfo.io/json`. A kill switch or second VPN client can override routes/DNS. |
 | Need to stop immediately | Run `~/vpngate-off.sh`. If a script was interrupted, this also cleans up the background VPN Gate daemon. |
 
@@ -437,7 +445,7 @@ brew untap davegallant/public
 
 - Verified setup: macOS 27.2.1 on Apple Silicon (arm64), Homebrew 7.0.22, OpenVPN 2.7.10, vpngate 0.9.1.
 - Scripts were checked with `zsh -n`.
-- Ranking and history logic was tested offline with sample server lists covering unused selection, 24-hour exclusion, 30-minute failure cooldown, current-server exclusion, quality-tier ordering, and all-used oldest-first fallback.
+- Ranking and history logic was tested offline with sample server lists covering unused selection, 24-hour success exclusion, 24-hour failure exclusion with no retries during the window (including a failure newer than an older success), duplicate-host handling, malformed history rows, current-server exclusion, quality-tier ordering, and all-used oldest-first fallback.
 - A live connection depends on VPN Gate volunteer servers being up and reachable from your network. The scripts try up to five candidates automatically.
 - Latency is total HTTPS request time through the tunnel to `gstatic.com/generate_204` (DNS + TCP + TLS + tiny HTTP response), not ICMP ping.
 - Intel Macs are supported through Homebrew path detection but were not directly tested here.

@@ -11,7 +11,7 @@
 # After connecting, the script loads a tiny page through the tunnel and rejects
 # servers that fail or are slower than VPNGATE_MAX_LATENCY_MS (default 5000 ms).
 # Successful servers are remembered in ~/.vpngate/history.tsv for 24 hours;
-# failed servers are skipped for 30 minutes.
+# failed servers are skipped for 24 hours too and are never retried in that window.
 
 set -u
 
@@ -30,9 +30,9 @@ Usage: ~/vpngate-on.sh [--next] [--country <country>] [--reset-history]
   --reset-history    Clear the used-server history and exit.
   -h, --help         Show this help.
 
-Every successful server is remembered for 24h. Failed servers are skipped for
-30 minutes. If every good server was used in the last 24h, the one used longest
-ago is reused.
+Every server — successful or failed — is skipped for 24h. If no unused server
+is left, the successful server used longest ago is reused; failed servers are
+not retried during the 24h window. Use --reset-history to clear cooldowns.
 
 Environment overrides:
   VPNGATE_MAX_LATENCY_MS=5000   max acceptable page-load latency in ms
@@ -67,7 +67,7 @@ CONNECT_TIMEOUT="${VPNGATE_CONNECT_TIMEOUT:-35}"
 MAX_ATTEMPTS="${VPNGATE_MAX_ATTEMPTS:-5}"
 LATENCY_URL="${VPNGATE_LATENCY_URL:-https://www.gstatic.com/generate_204}"
 REUSE_AFTER_SECS=86400
-FAIL_COOLDOWN_SECS=1800
+FAIL_COOLDOWN_SECS=86400
 
 BREW_BIN="/opt/homebrew/bin/brew"
 [[ -x "$BREW_BIN" ]] || BREW_BIN="$(command -v brew 2>/dev/null || true)"
@@ -85,6 +85,11 @@ for f in "$VP" "$OPENVPN_SBIN/openvpn"; do
     exit 1
   fi
 done
+
+if [[ ! -x /usr/bin/python3 ]]; then
+  echo "Missing /usr/bin/python3 — run: xcode-select --install" >&2
+  exit 1
+fi
 
 VPN_PATH="$OPENVPN_SBIN:$BREW_PREFIX/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 vg() { sudo -n env PATH="$VPN_PATH" "$VP" "$@"; }
@@ -154,7 +159,7 @@ if [[ -z "$LIST_CSV" ]]; then
 fi
 
 CANDIDATES="$(printf '%s\n' "$LIST_CSV" | /usr/bin/python3 -c '
-import csv, sys, time
+import csv, math, sys, time
 
 history_path = sys.argv[1]
 current = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -174,7 +179,9 @@ try:
                 ts = float(parts[0])
             except ValueError:
                 continue
-            status, host = parts[1], parts[2]
+            if not math.isfinite(ts):
+                continue
+            status, host = parts[1], parts[2].strip()
             if not host:
                 continue
             if status == "ok":
@@ -184,28 +191,13 @@ try:
 except FileNotFoundError:
     pass
 
-used_recent = {h for h, ts in last_ok.items() if now - ts < reuse_after}
-failed_recent = {h for h, ts in last_fail.items() if now - ts < fail_cooldown}
+def is_recent(ts, window):
+    # Treat timestamps in the future as recent too, so a clock change never
+    # makes a failed server eligible again earlier than expected.
+    return now - ts < window
 
-rows = []
-for r in csv.DictReader(sys.stdin):
-    host = (r.get("HostName") or "").strip()
-    if not host:
-        continue
-    try:
-        ping = int(float(r.get("Ping") or 9999))
-        score = int(float(r.get("Score") or 0))
-    except ValueError:
-        continue
-    if ping <= 0:
-        ping = 9999
-    rows.append({
-        "host": host,
-        "country": (r.get("CountryLong") or "").strip(),
-        "ip": (r.get("IP") or "").strip(),
-        "ping": ping,
-        "score": score,
-    })
+used_recent = {h for h, ts in last_ok.items() if is_recent(ts, reuse_after)}
+failed_recent = {h for h, ts in last_fail.items() if is_recent(ts, fail_cooldown)}
 
 def tier(r):
     p, s = r["ping"], r["score"]
@@ -220,39 +212,86 @@ def tier(r):
 def rank(r):
     return (tier(r), r["ping"], -r["score"])
 
-eligible = [r for r in rows if r["host"] != current] if current else rows
+def print_row(r):
+    print("%s|%s|%s|%s|%s" % (r["host"], r["country"], r["ip"], r["ping"], r["score"]))
+
+by_host = {}
+for r in csv.DictReader(sys.stdin):
+    host = (r.get("HostName") or "").strip()
+    if not host:
+        continue
+    try:
+        ping = int(float(r.get("Ping") or 0))
+    except (TypeError, ValueError, OverflowError):
+        ping = 0
+    try:
+        score = int(float(r.get("Score") or 0))
+    except (TypeError, ValueError, OverflowError):
+        score = 0
+    if ping <= 0:
+        ping = 9999
+    row = {
+        "host": host,
+        "country": (r.get("CountryLong") or "").strip(),
+        "ip": (r.get("IP") or "").strip(),
+        "ping": ping,
+        "score": score,
+    }
+    prev = by_host.get(host)
+    if prev is None or rank(row) < rank(prev):
+        by_host[host] = row
+
+rows = list(by_host.values())
+if not rows:
+    sys.exit(0)
+
+eligible = [r for r in rows if r["host"] != current] if current else list(rows)
 if not eligible:
-    eligible = rows
+    eligible = list(rows)
 
 unused = [r for r in eligible if r["host"] not in used_recent and r["host"] not in failed_recent]
 unused.sort(key=rank)
 
 if unused:
-    chosen = unused
-    reuse = False
-else:
-    reuse_pool = [r for r in eligible if r["host"] in used_recent and r["host"] not in failed_recent]
-    if not reuse_pool:
-        reuse_pool = [r for r in eligible if r["host"] not in failed_recent]
-    if not reuse_pool:
-        reuse_pool = eligible
-    reuse_pool.sort(key=lambda r: (last_ok.get(r["host"], 0.0), rank(r)))
-    chosen = reuse_pool
-    reuse = True
-
-if not chosen:
+    for r in unused:
+        print_row(r)
     sys.exit(0)
 
-if reuse:
-    print("#REUSE")
-for r in chosen:
-    print("%s|%s|%s|%s|%s" % (r["host"], r["country"], r["ip"], r["ping"], r["score"]))
-' "$HISTORY" "$CURRENT_HOST" "$REUSE_AFTER_SECS" "$FAIL_COOLDOWN_SECS")"
+# Every eligible server was used and/or failed within its cooldown window.
+# Never retry a recently failed server; only reuse a successful one, oldest first.
+reuse_pool = [r for r in eligible if r["host"] in used_recent and r["host"] not in failed_recent]
+if not reuse_pool:
+    print("#COOLDOWN")
+    sys.exit(0)
+
+reuse_pool.sort(key=lambda r: (last_ok.get(r["host"], 0.0), rank(r)))
+print("#REUSE")
+for r in reuse_pool:
+    print_row(r)
+' "$HISTORY" "$CURRENT_HOST" "$REUSE_AFTER_SECS" "$FAIL_COOLDOWN_SECS")" || {
+  echo "Could not evaluate the VPN Gate server list." >&2
+  exit 1
+}
 
 REUSE_WARN=0
-if printf '%s\n' "$CANDIDATES" | head -1 | grep -q '^#REUSE$'; then
-  REUSE_WARN=1
-  CANDIDATES="$(printf '%s\n' "$CANDIDATES" | sed '1{/^#REUSE$/d;}')"
+COOLDOWN_ONLY=0
+FIRST_LINE="$(printf '%s\n' "$CANDIDATES" | head -1)"
+case "$FIRST_LINE" in
+  '#REUSE')
+    REUSE_WARN=1
+    CANDIDATES="$(printf '%s\n' "$CANDIDATES" | sed '1d')"
+    ;;
+  '#COOLDOWN')
+    COOLDOWN_ONLY=1
+    CANDIDATES=""
+    ;;
+esac
+
+if [[ "$COOLDOWN_ONLY" -eq 1 ]]; then
+  echo "No usable VPN Gate server left${COUNTRY:+ for country '$COUNTRY'}: every candidate was used or failed within the last 24h." >&2
+  echo "Recently failed servers are never retried during that window." >&2
+  echo "Wait for the cooldown to expire, or clear it with: ~/vpngate-on.sh --reset-history" >&2
+  exit 1
 fi
 
 if [[ -z "$CANDIDATES" ]]; then
@@ -262,7 +301,7 @@ if [[ -z "$CANDIDATES" ]]; then
 fi
 
 if [[ "$REUSE_WARN" -eq 1 ]]; then
-  echo "Note: every good server was used in the last 24h — reusing the one used longest ago."
+  echo "Note: every good server was used in the last 24h — reusing the one used longest ago (recently failed servers are still skipped)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -313,8 +352,22 @@ while IFS='|' read -r host country ip ping score; do
   echo "[$ATTEMPT/$MAX_ATTEMPTS] $host — $country ($ip), ping ${ping} ms, score $score"
   : > "$CONNLOG"
 
-  if ! attempt_connect "$host" "$CONNLOG"; then
-    echo "  -> could not connect within ${CONNECT_TIMEOUT}s. Last log lines:"
+  # Refresh cached sudo credentials without prompting; an expired admin
+  # timestamp is an environment problem and must not mark the server failed.
+  if ! sudo -n -v 2>/dev/null; then
+    echo "  -> admin authorization expired; stopping without marking this server as failed." >&2
+    echo "     Re-run ~/vpngate-next.sh from Terminal to enter your password again." >&2
+    exit 1
+  fi
+
+  ATTEMPT_RC=0
+  attempt_connect "$host" "$CONNLOG" || ATTEMPT_RC=$?
+  if (( ATTEMPT_RC != 0 )); then
+    if (( ATTEMPT_RC == 124 )); then
+      echo "  -> timed out after ${CONNECT_TIMEOUT}s waiting for CONNECTED; trying next server. Last log lines:"
+    else
+      echo "  -> could not connect (exit ${ATTEMPT_RC}); trying next server. Last log lines:"
+    fi
     grep -v -E 'VERIFY|TLS: move_session|tls_multi_process' "$CONNLOG" 2>/dev/null | tail -5 | sed 's/^/     /'
     vg disconnect >/dev/null 2>&1 || true
     record_history fail "$host" "$country" "$ip" "$ping" "$score" 0
@@ -362,8 +415,8 @@ done <<< "$CANDIDATES"
 if [[ -z "$CONNECTED_HOST" ]]; then
   echo
   echo "VPN Gate could not connect to a working server among the $ATTEMPT tried." >&2
-  echo "Failed servers are skipped for 30 minutes. Make sure your own VPN is fully" >&2
-  echo "off and its kill switch is disabled, then run ~/vpngate-next.sh again." >&2
+  echo "Each failed server is skipped for the next 24 hours. Make sure your own VPN" >&2
+  echo "is fully off and its kill switch is disabled, then run ~/vpngate-next.sh again." >&2
   exit 1
 fi
 
